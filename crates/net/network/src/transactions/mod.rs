@@ -99,7 +99,7 @@ use std::{
         Arc,
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot, oneshot::error::RecvError};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -131,6 +131,14 @@ pub struct TransactionsHandle<N: NetworkPrimitives = EthNetworkPrimitives> {
 impl<N: NetworkPrimitives> TransactionsHandle<N> {
     fn send(&self, cmd: TransactionsCommand<N>) {
         let _ = self.manager_tx.send(cmd);
+    }
+
+    /// Clean up internal tracking for the given transaction hashes.
+    pub fn cleanup_transactions(&self, hashes: Vec<TxHash>) {
+        if hashes.is_empty() {
+            return
+        }
+        self.send(TransactionsCommand::CleanupTransactions(hashes))
     }
 
     /// Fetch the [`PeerRequestSender`] for the given peer.
@@ -1269,6 +1277,11 @@ where
                 let sender = self.peers.get(&peer_id).map(|peer| peer.request_tx.clone());
                 peer_request_sender.send(sender).ok();
             }
+            TransactionsCommand::CleanupTransactions(hashes) => {
+                for hash in hashes {
+                    self.transactions_by_peers.remove(&hash);
+                }
+            }
         }
     }
 
@@ -1375,7 +1388,7 @@ where
     /// Handles dedicated transaction events related to the `eth` protocol.
     fn on_network_tx_event(&mut self, event: NetworkTransactionEvent<N>) {
         match event {
-            NetworkTransactionEvent::IncomingTransactions { peer_id, msg } => {
+            NetworkTransactionEvent::IncomingTransactions { peer_id, msg, .. } => {
                 if !self.accepts_incoming_from(&peer_id) {
                     trace!(target: "net::tx", peer_id=format!("{peer_id:#}"), policy=?self.config.ingress_policy, "Ignoring full transactions from peer blocked by ingress policy");
                     return;
@@ -1399,7 +1412,7 @@ where
                     self.report_peer_bad_transactions(peer_id);
                 }
             }
-            NetworkTransactionEvent::IncomingPooledTransactionHashes { peer_id, msg } => {
+            NetworkTransactionEvent::IncomingPooledTransactionHashes { peer_id, msg, .. } => {
                 if !self.accepts_incoming_from(&peer_id) {
                     trace!(target: "net::tx", peer_id=format!("{peer_id:#}"), policy=?self.config.ingress_policy, "Ignoring transaction hashes from peer blocked by ingress policy");
                     return;
@@ -2516,6 +2529,8 @@ enum TransactionsCommand<N: NetworkPrimitives = EthNetworkPrimitives> {
         peer_id: PeerId,
         peer_request_sender: oneshot::Sender<Option<PeerRequestSender<PeerRequest<N>>>>,
     },
+    /// Clean up internal tracking for the given transaction hashes.
+    CleanupTransactions(Vec<TxHash>),
 }
 
 /// All events related to transactions emitted by the network.
@@ -2529,6 +2544,8 @@ pub enum NetworkTransactionEvent<N: NetworkPrimitives = EthNetworkPrimitives> {
         peer_id: PeerId,
         /// The received transactions.
         msg: Transactions<N::BroadcastedTransaction>,
+        /// Unix timestamp in milliseconds when the message was received from the wire.
+        observed_at_ms: u64,
     },
     /// Represents the event of receiving a list of transaction hashes from a peer.
     IncomingPooledTransactionHashes {
@@ -2536,6 +2553,8 @@ pub enum NetworkTransactionEvent<N: NetworkPrimitives = EthNetworkPrimitives> {
         peer_id: PeerId,
         /// The received new pooled transaction hashes.
         msg: NewPooledTransactionHashes,
+        /// Unix timestamp in milliseconds when the message was received from the wire.
+        observed_at_ms: u64,
     },
     /// Represents the event of receiving a `GetPooledTransactions` request from a peer.
     GetPooledTransactions {
@@ -2592,6 +2611,12 @@ impl Default for PendingPoolImportsInfo {
     }
 }
 
+/// Returns the current Unix timestamp in milliseconds.
+#[inline]
+pub fn get_unix_timestamp() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
 #[derive(Debug, Default)]
 struct TxManagerPollDurations {
     acc_network_events: Duration,
@@ -2608,11 +2633,11 @@ impl<N: NetworkPrimitives> InMemorySize for NetworkTransactionEvent<N> {
     // `InMemorySize` via `SignedTransaction: InMemorySize`, so no extra bound is needed.
     fn size(&self) -> usize {
         match self {
-            Self::IncomingTransactions { peer_id, msg } => {
+            Self::IncomingTransactions { peer_id, msg, .. } => {
                 core::mem::size_of_val(peer_id) +
                     msg.0.iter().map(InMemorySize::size).sum::<usize>()
             }
-            Self::IncomingPooledTransactionHashes { peer_id, msg } => {
+            Self::IncomingPooledTransactionHashes { peer_id, msg, .. } => {
                 core::mem::size_of_val(peer_id) + msg.size()
             }
             Self::GetPooledTransactions { peer_id, request, response } => {
@@ -2926,6 +2951,7 @@ mod tests {
         transactions.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
             peer_id: *peer1.peer_id(),
             msg: Transactions(vec![signed_tx.clone()]),
+            observed_at_ms: 0,
         });
         poll_fn(|cx| {
             let _ = transactions.poll_unpin(cx);
@@ -2992,6 +3018,7 @@ mod tests {
         transactions.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
             peer_id: *peer1.peer_id(),
             msg: Transactions(vec![signed_tx.clone()]),
+            observed_at_ms: 0,
         });
         poll_fn(|cx| {
             let _ = transactions.poll_unpin(cx);
@@ -3070,6 +3097,7 @@ mod tests {
                 sizes: vec![txs[0].encode_2718_len()],
                 hashes: txs_hashes.clone(),
             }),
+            observed_at_ms: 0,
         });
         assert_eq!(tx_manager.transaction_fetcher.num_hashes(), 0);
 
@@ -3078,6 +3106,7 @@ mod tests {
             msg: NewPooledTransactionHashes::from(NewPooledTransactionHashes66::from(
                 txs_hashes.clone(),
             )),
+            observed_at_ms: 0,
         });
 
         // advance the transaction manager future to send the request
@@ -3173,6 +3202,7 @@ mod tests {
         transactions.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
             peer_id: *peer1.peer_id(),
             msg: Transactions(vec![signed_tx.clone()]),
+            observed_at_ms: 0,
         });
         assert!(transactions
             .transactions_by_peers

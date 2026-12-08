@@ -102,7 +102,11 @@ impl TxFetchHarness {
     /// Delivers an announcement from the peer to the manager.
     fn announce(&mut self, peer_id: PeerId, msg: NewPooledTransactionHashes) {
         self.manager.on_network_tx_event(
-            NetworkTransactionEvent::IncomingPooledTransactionHashes { peer_id, msg },
+            NetworkTransactionEvent::IncomingPooledTransactionHashes {
+                peer_id,
+                msg,
+                observed_at_ms: 0,
+            },
         );
     }
 

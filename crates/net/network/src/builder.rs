@@ -8,7 +8,8 @@ use crate::{
             AnnouncementFilteringPolicy, StrictEthAnnouncementFilter, TransactionPropagationKind,
         },
         policy::NetworkPolicies,
-        TransactionPropagationPolicy, TransactionsManager, TransactionsManagerConfig,
+        NetworkTransactionEvent, TransactionPropagationPolicy, TransactionsManager,
+        TransactionsManagerConfig,
     },
     NetworkHandle, NetworkManager,
 };
@@ -111,6 +112,23 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
             transactions_manager_config,
             TransactionPropagationKind::default(),
         )
+    }
+
+    /// Creates a new [`TransactionsManager`] and wires it to the network, and additionally forwards
+    /// a copy of every incoming transaction and transaction hash announcement to `tx_sender`.
+    ///
+    /// The forwarded [`NetworkTransactionEvent`]s carry the id of the peer that sent the message
+    /// and the time it was received, and are emitted by the [`NetworkManager`] before the message
+    /// is handed to the [`TransactionsManager`].
+    pub fn transactions_with_sender<Pool: TransactionPool>(
+        self,
+        pool: Pool,
+        transactions_manager_config: TransactionsManagerConfig,
+        tx_sender: mpsc::UnboundedSender<NetworkTransactionEvent<N>>,
+    ) -> NetworkBuilder<TransactionsManager<Pool, N>, Eth, N> {
+        let mut builder = self.transactions(pool, transactions_manager_config);
+        builder.network.set_transactions_observer(tx_sender);
+        builder
     }
 
     /// Creates a new [`TransactionsManager`] and wires it to the network.

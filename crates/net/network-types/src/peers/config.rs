@@ -1,6 +1,6 @@
 //! Configuration for peering.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, fmt, net::IpAddr, sync::Arc, time::Duration};
 
 use reth_net_banlist::{BanList, IpFilter};
 use reth_network_peers::{NodeRecord, TrustedPeer};
@@ -124,6 +124,40 @@ pub const DEFAULT_PEER_ROTATION_INTERVAL: Duration = Duration::from_mins(5);
 /// Minimum connection uptime before a peer is eligible for rotation eviction.
 pub const PEER_ROTATION_MIN_UPTIME: Duration = Duration::from_mins(10);
 
+/// A dynamic predicate deciding whether a peer IP may be connected to or accepted from.
+///
+/// Unlike the static CIDR based [`IpFilter`], this is evaluated on every inbound connection and
+/// every outbound dial candidate, so the decision may change at runtime (e.g. geo/region based
+/// filtering that is temporarily lifted).
+#[derive(Clone)]
+pub struct IpPredicate(Arc<dyn Fn(&IpAddr) -> bool + Send + Sync>);
+
+impl IpPredicate {
+    /// Wraps the given predicate. Only IPs for which it returns `true` are allowed.
+    pub fn new(predicate: Arc<dyn Fn(&IpAddr) -> bool + Send + Sync>) -> Self {
+        Self(predicate)
+    }
+
+    /// Returns `true` if the given IP is allowed.
+    pub fn is_allowed(&self, ip: &IpAddr) -> bool {
+        (self.0)(ip)
+    }
+}
+
+impl fmt::Debug for IpPredicate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("IpPredicate(<fn>)")
+    }
+}
+
+impl PartialEq for IpPredicate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for IpPredicate {}
+
 /// Config type for initiating a `PeersManager` instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -181,6 +215,12 @@ pub struct PeersConfig {
     /// IPs within the specified CIDR ranges will be allowed.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub ip_filter: IpFilter,
+    /// Optional dynamic IP predicate, applied to inbound connections and outbound dial
+    /// candidates in addition to [`Self::ip_filter`].
+    ///
+    /// This can be used for country/region-based filtering.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub ip_predicate: Option<IpPredicate>,
     /// If true, discovered peers without a confirmed ENR [`ForkId`](alloy_eip2124::ForkId)
     /// (EIP-868) will not be added to the peer set until their fork ID is verified.
     ///
@@ -210,6 +250,7 @@ impl Default for PeersConfig {
             max_backoff_count: 5,
             incoming_ip_throttle_duration: INBOUND_IP_THROTTLE_DURATION,
             ip_filter: IpFilter::default(),
+            ip_predicate: None,
             enforce_enr_fork_id: false,
             peer_rotation_interval: Some(DEFAULT_PEER_ROTATION_INTERVAL),
         }
@@ -351,6 +392,18 @@ impl PeersConfig {
     /// Configure the IP filter for restricting network connections to specific IP ranges.
     pub fn with_ip_filter(mut self, ip_filter: IpFilter) -> Self {
         self.ip_filter = ip_filter;
+        self
+    }
+
+    /// Sets a dynamic IP predicate for country/region-based filtering.
+    ///
+    /// Only IPs for which the predicate returns `true` are accepted on inbound connections and
+    /// considered for outbound dials.
+    pub fn with_ip_predicate(
+        mut self,
+        predicate: Arc<dyn Fn(&IpAddr) -> bool + Send + Sync>,
+    ) -> Self {
+        self.ip_predicate = Some(IpPredicate::new(predicate));
         self
     }
 

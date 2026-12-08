@@ -36,7 +36,7 @@ use crate::{
     session::SessionManager,
     state::NetworkState,
     swarm::{Swarm, SwarmEvent},
-    transactions::NetworkTransactionEvent,
+    transactions::{get_unix_timestamp, NetworkTransactionEvent},
     FetchClient, NetworkBuilder,
 };
 use futures::{Future, StreamExt};
@@ -119,6 +119,12 @@ pub struct NetworkManager<N: NetworkPrimitives = EthNetworkPrimitives> {
     /// Sender half to send events to the
     /// [`TransactionsManager`](crate::transactions::TransactionsManager) task, if configured.
     to_transactions_manager: Option<MemoryBoundedSender<NetworkTransactionEvent<N>>>,
+    /// Sender half that receives a copy of every incoming transaction gossip message, if
+    /// configured.
+    ///
+    /// Unlike [`Self::to_transactions_manager`] this channel is unbounded, so the observer sees
+    /// every message even if the `TransactionsManager` channel is at capacity.
+    to_transactions_observer: Option<mpsc::UnboundedSender<NetworkTransactionEvent<N>>>,
     /// Sender half to send events to the
     /// [`EthRequestHandler`](crate::eth_requests::EthRequestHandler) task, if configured.
     ///
@@ -185,6 +191,17 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     /// [`TransactionsManager`](crate::transactions::TransactionsManager).
     pub fn set_transactions(&mut self, tx: MemoryBoundedSender<NetworkTransactionEvent<N>>) {
         self.to_transactions_manager = Some(tx);
+    }
+
+    /// Sets a channel that receives a copy of every incoming
+    /// [`NetworkTransactionEvent::IncomingTransactions`] and
+    /// [`NetworkTransactionEvent::IncomingPooledTransactionHashes`] event, stamped with the time
+    /// the message was received from the peer's session.
+    pub fn set_transactions_observer(
+        &mut self,
+        tx: mpsc::UnboundedSender<NetworkTransactionEvent<N>>,
+    ) {
+        self.to_transactions_observer = Some(tx);
     }
 
     /// Sets the dedicated channel for events intended for the
@@ -372,6 +389,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             block_import,
             event_sender,
             to_transactions_manager: None,
+            to_transactions_observer: None,
             to_eth_request_handler: None,
             num_active_peers,
             metrics: Default::default(),
@@ -516,6 +534,18 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 }
                 TrySendError::Closed(_) => {}
             }
+        }
+    }
+
+    /// Sends a copy of an incoming transaction gossip event to the observer, if configured.
+    ///
+    /// The observer is dropped once its receiving half is closed.
+    fn notify_tx_observer(&mut self, event: impl FnOnce() -> NetworkTransactionEvent<N>) {
+        if let Some(ref tx) = self.to_transactions_observer &&
+            tx.send(event()).is_err()
+        {
+            warn!(target: "net", "Transactions observer channel closed, dropping observer");
+            self.to_transactions_observer = None;
         }
     }
 
@@ -675,18 +705,34 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 });
             }
             PeerMessage::PooledTransactions(msg) => {
+                let observed_at_ms = get_unix_timestamp();
+                self.notify_tx_observer(|| {
+                    NetworkTransactionEvent::IncomingPooledTransactionHashes {
+                        peer_id,
+                        msg: msg.clone(),
+                        observed_at_ms,
+                    }
+                });
                 self.notify_tx_manager(NetworkTransactionEvent::IncomingPooledTransactionHashes {
                     peer_id,
                     msg,
+                    observed_at_ms,
                 });
             }
             PeerMessage::EthRequest(req) => {
                 self.on_eth_request(peer_id, req);
             }
             PeerMessage::ReceivedTransaction(msg) => {
+                let observed_at_ms = get_unix_timestamp();
+                self.notify_tx_observer(|| NetworkTransactionEvent::IncomingTransactions {
+                    peer_id,
+                    msg: msg.clone(),
+                    observed_at_ms,
+                });
                 self.notify_tx_manager(NetworkTransactionEvent::IncomingTransactions {
                     peer_id,
                     msg,
+                    observed_at_ms,
                 });
             }
             PeerMessage::SendTransactions(_) | PeerMessage::SendBroadcastPoolTransactions(_) => {
@@ -1241,6 +1287,57 @@ mod tests {
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn transactions_observer_receives_stamped_copies() {
+        use alloy_primitives::B256;
+        use reth_eth_wire::{NewPooledTransactionHashes, NewPooledTransactionHashes66};
+
+        let config = NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+            SecretKey::new(&mut rand::rng()),
+            Runtime::test(),
+        )
+        .disable_discovery()
+        .listener_addr("127.0.0.1:0".parse().unwrap())
+        .build(NoopProvider::default());
+        let mut network = NetworkManager::new(config).await.unwrap();
+
+        let (observer_tx, mut observer_rx) = mpsc::unbounded_channel();
+        network.set_transactions_observer(observer_tx);
+
+        let peer_id = PeerId::random();
+        let hashes = vec![B256::repeat_byte(1), B256::repeat_byte(2)];
+        let before = get_unix_timestamp();
+        network.on_peer_message(
+            peer_id,
+            PeerMessage::PooledTransactions(NewPooledTransactionHashes::Eth66(
+                NewPooledTransactionHashes66(hashes.clone()),
+            )),
+        );
+
+        match observer_rx.try_recv().expect("observer must receive the announcement") {
+            NetworkTransactionEvent::IncomingPooledTransactionHashes {
+                peer_id: from,
+                msg,
+                observed_at_ms,
+            } => {
+                assert_eq!(from, peer_id);
+                assert_eq!(msg, NewPooledTransactionHashes::Eth66(NewPooledTransactionHashes66(hashes)));
+                assert!(observed_at_ms >= before);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+
+        // a closed observer is dropped instead of being retried on every message
+        drop(observer_rx);
+        network.on_peer_message(
+            peer_id,
+            PeerMessage::PooledTransactions(NewPooledTransactionHashes::Eth66(
+                NewPooledTransactionHashes66(vec![B256::repeat_byte(3)]),
+            )),
+        );
+        assert!(network.to_transactions_observer.is_none());
+    }
 
     #[tokio::test]
     async fn rejected_dials_release_slots_and_refill() {

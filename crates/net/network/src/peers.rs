@@ -104,6 +104,8 @@ pub struct PeersManager {
     incoming_ip_throttle_duration: Duration,
     /// IP address filter for restricting network connections to specific IP ranges.
     ip_filter: reth_net_banlist::IpFilter,
+    /// Optional dynamic IP predicate for country/region-based filtering.
+    ip_predicate: Option<reth_network_types::peers::IpPredicate>,
     /// If true, discovered peers without a confirmed ENR fork ID will not be added until their
     /// fork ID is verified via EIP-868.
     enforce_enr_fork_id: bool,
@@ -132,6 +134,7 @@ impl PeersManager {
             max_backoff_count,
             incoming_ip_throttle_duration,
             ip_filter,
+            ip_predicate,
             enforce_enr_fork_id,
             peer_rotation_interval,
         } = config;
@@ -241,6 +244,7 @@ impl PeersManager {
             net_connection_state: NetworkConnectionState::default(),
             incoming_ip_throttle_duration,
             ip_filter,
+            ip_predicate,
             enforce_enr_fork_id,
             peer_rotation_sleep: peer_rotation_interval
                 .map(|mean| Box::pin(tokio::time::sleep(jitter_rotation_interval(mean)))),
@@ -350,7 +354,8 @@ impl PeersManager {
 
     /// Invoked when a new _incoming_ tcp connection is accepted.
     ///
-    /// returns an error if the inbound ip address is on the ban list
+    /// returns an error if the inbound ip address is on the ban list or rejected by the IP
+    /// predicate
     pub(crate) fn on_incoming_pending_session(
         &mut self,
         addr: IpAddr,
@@ -367,6 +372,13 @@ impl PeersManager {
                 .is_some_and(|until| *until > std::time::Instant::now())
         {
             return Err(InboundConnectionError::IpBanned)
+        }
+
+        if let Some(predicate) = &self.ip_predicate &&
+            !predicate.is_allowed(&addr)
+        {
+            trace!(target: "net::peers", ?addr, "IP rejected by predicate");
+            return Err(InboundConnectionError::ExceedsCapacity)
         }
 
         // check if we even have slots for a new incoming connection
@@ -1045,6 +1057,13 @@ impl PeersManager {
             return
         }
 
+        // never track peers that advertise a loopback, private or unspecified address
+        match ip_addr {
+            IpAddr::V4(v4) if v4.is_loopback() || v4.is_private() || v4.is_unspecified() => return,
+            IpAddr::V6(v6) if v6.is_loopback() || v6.is_unspecified() => return,
+            _ => {}
+        }
+
         let mut reset_dial_failures = false;
         match self.peers.entry(peer_id) {
             Entry::Occupied(mut entry) => {
@@ -1272,7 +1291,10 @@ impl PeersManager {
                 peer.state.is_unconnected() &&
                 (!(self.trusted_nodes_only || trusted_only) ||
                     peer.is_trusted() ||
-                    self.trusted_peer_ids.contains(*peer_id))
+                    self.trusted_peer_ids.contains(*peer_id)) &&
+                self.ip_predicate
+                    .as_ref()
+                    .is_none_or(|predicate| predicate.is_allowed(&peer.addr.tcp().ip()))
         });
 
         // keep track of the best peer, if there's one
@@ -5072,5 +5094,72 @@ mod tests {
         assert!(peers.peers.is_empty());
         assert_eq!(peers.num_pending_outbound_connections(), 0);
         assert_eq!(peers.num_outbound_connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_ip_predicate_blocks_inbound_connection() {
+        let blocked: IpAddr = "8.8.8.8".parse().unwrap();
+        let config = PeersConfig::test()
+            .with_ip_predicate(std::sync::Arc::new(move |ip: &IpAddr| *ip != blocked));
+        let mut peers = PeersManager::new(config);
+
+        let allowed: IpAddr = "1.1.1.1".parse().unwrap();
+        assert!(peers.on_incoming_pending_session(allowed).is_ok());
+
+        match peers.on_incoming_pending_session(blocked) {
+            Err(InboundConnectionError::ExceedsCapacity) => {}
+            other => panic!("expected ExceedsCapacity, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ip_predicate_gates_outbound_dials_dynamically() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let blocked: IpAddr = "8.8.8.8".parse().unwrap();
+        let open = Arc::new(AtomicBool::new(false));
+        let open_flag = open.clone();
+        let config = PeersConfig::test().with_ip_predicate(Arc::new(move |ip: &IpAddr| {
+            open_flag.load(Ordering::Relaxed) || *ip != blocked
+        }));
+        let mut peers = PeersManager::new(config);
+
+        // the peer is tracked, but must not be picked as a dial candidate while filtered
+        let peer_id = PeerId::repeat_byte(1);
+        peers.add_peer(peer_id, PeerAddr::from_tcp(SocketAddr::new(blocked, 30303)), None);
+        assert!(peers.peers.contains_key(&peer_id));
+        assert!(peers.best_unconnected(false).is_none());
+
+        // once the predicate opens up the same peer becomes eligible
+        open.store(true, Ordering::Relaxed);
+        assert_eq!(peers.best_unconnected(false).map(|(id, _)| id), Some(peer_id));
+
+        // and is skipped again when it closes
+        open.store(false, Ordering::Relaxed);
+        assert!(peers.best_unconnected(false).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_non_routable_peers_are_not_tracked() {
+        let mut peers = PeersManager::new(PeersConfig::test());
+
+        for (byte, ip) in
+            ["127.0.0.1", "10.1.2.3", "192.168.1.10", "172.16.0.5", "0.0.0.0", "::1", "::"]
+                .into_iter()
+                .enumerate()
+        {
+            let peer_id = PeerId::repeat_byte(byte as u8 + 1);
+            let addr = SocketAddr::new(ip.parse().unwrap(), 30303);
+            peers.add_peer(peer_id, PeerAddr::from_tcp(addr), None);
+            assert!(!peers.peers.contains_key(&peer_id), "{ip} must not be tracked");
+        }
+
+        let peer_id = PeerId::repeat_byte(0xaa);
+        let addr = SocketAddr::new("1.1.1.1".parse().unwrap(), 30303);
+        peers.add_peer(peer_id, PeerAddr::from_tcp(addr), None);
+        assert!(peers.peers.contains_key(&peer_id));
     }
 }
